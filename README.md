@@ -99,12 +99,12 @@ data as one object. Above 50 shards the pairwise matrix is skipped unless
 ### `granite merge <TARGET>... --into <DIR>`
 
 Materialises the union. Every `(hash, path)` pair in the inputs is written
-at `path` under `DIR`; a hash with five paths produces five entries,
-hardlinked to each other where the filesystem allows.
+at `path` under `DIR`; a hash with five paths produces five independent
+copies. `--layout hash` stores each content once.
 
 ```
 $ granite merge /mnt/drive-a /mnt/drive-b --into /tank/photos
-wrote 44120 files (401220034711 bytes), linked 3, already present 0, failed 0
+wrote 44120 files (401220034711 bytes), already present 0, failed 0
 fingerprint 9b31…
 ```
 
@@ -133,8 +133,7 @@ is reported and left as a temp file; the merge continues and exits 3. A
 re-run skips anything already present and correct, so a crashed merge is
 resumed by running it again.
 
-`--dry-run` prints the plan, and the collision list if any, and writes nothing. `--link`
-hardlinks from sources on the same device instead of copying. `--layout hash`
+`--dry-run` prints the plan, and the collision list if any, and writes nothing. `--layout hash`
 writes each distinct content once at `objects/<xx>/<hash>` with a
 `.granite/paths` index mapping hashes to their paths; nothing can collide.
 
@@ -142,8 +141,7 @@ writes each distinct content once at `objects/<xx>/<hash>` with a
 If `DIR` already has an index, it is an implicit input: `merge B --into DIR`
 is `merge DIR B --into DIR`, so drives can be added one at a time. Files
 already in `DIR` are trusted rather than re-read, collisions against them are
-reported like any other, and a new path whose content `DIR` already holds is
-hardlinked to it. `--layout` must match the layout `DIR` was built with.
+reported like any other. `--layout` must match the layout `DIR` was built with.
 
 `--under PREFIX` places every source path under `PREFIX/` in the output,
 which keeps unrelated drives from colliding:

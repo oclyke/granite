@@ -44,8 +44,6 @@ fn do_scan(root: &Path, force: bool) -> Vec<u8> {
 fn merge_opts() -> MergeOptions {
     MergeOptions {
         layout: OutputLayout::Paths,
-        link: false,
-        dedupe_links: true,
         index_dir: None,
         under: None,
         pairwise: None,
@@ -61,7 +59,7 @@ fn do_merge(roots: &[PathBuf], into: &Path) -> MergeReport {
 /// filesystem (APFS), where the second spelling cannot be materialised.
 fn merge_with(roots: &[PathBuf], into: &Path, opts: &MergeOptions) -> MergeReport {
     let mp = merge::prepare(roots, into, opts).unwrap();
-    let r = merge::execute(&mp, into, opts, &mut |_| {}, &mut |_| {}).unwrap();
+    let r = merge::execute(&mp, into, opts, &mut |_| {}).unwrap();
     for f in &r.failed {
         assert!(f.reason.contains("normalisation"), "{f:?}");
     }
@@ -209,11 +207,11 @@ fn merge_is_idempotent() {
     let f = fixture();
     let out = f.base.join("out");
     let first = do_merge(&f.shards, &out);
-    assert!(first.written + first.linked > 0);
+    assert!(first.written > 0);
     let before = read_tree(&out);
     let again = do_merge(&f.shards, &out);
-    assert_eq!((again.written, again.linked), (0, 0));
-    assert_eq!(again.existing, first.written + first.linked);
+    assert_eq!(again.written, 0);
+    assert_eq!(again.existing, first.written);
     assert_eq!(read_tree(&out), before);
 
     let mut roots = f.shards.clone();
@@ -285,9 +283,9 @@ fn plan_matches_merge() {
     let recs = records(&out.join(".granite/index"));
     assert_eq!(
         p.report.union.materialised_paths,
-        r.written + r.linked + r.failed.len() as u64
+        r.written + r.failed.len() as u64
     );
-    assert_eq!(recs.len() as u64, r.written + r.linked);
+    assert_eq!(recs.len() as u64, r.written);
     let distinct: BTreeMap<[u8; 32], u64> = recs.iter().map(|r| (r.hash, r.size)).collect();
     assert_eq!(p.report.union.distinct_hashes, distinct.len() as u64);
     assert_eq!(
@@ -386,7 +384,7 @@ fn collisions_block_paths_layout_with_locations() {
         "{claims:?}"
     );
     assert!(mp.blocked_by_collisions(OutputLayout::Paths));
-    assert!(merge::execute(&mp, &out, &opts, &mut |_| {}, &mut |_| {}).is_err());
+    assert!(merge::execute(&mp, &out, &opts, &mut |_| {}).is_err());
     assert!(!out.exists());
 
     let hashed = MergeOptions {
@@ -395,7 +393,7 @@ fn collisions_block_paths_layout_with_locations() {
     };
     let mp = merge::prepare(&roots, &out, &hashed).unwrap();
     assert!(!mp.blocked_by_collisions(OutputLayout::Hash));
-    let r = merge::execute(&mp, &out, &hashed, &mut |_| {}, &mut |_| {}).unwrap();
+    let r = merge::execute(&mp, &out, &hashed, &mut |_| {}).unwrap();
     assert!(r.failed.is_empty(), "{:?}", r.failed);
 }
 
@@ -408,7 +406,7 @@ fn hash_layout_has_no_collisions() {
         ..merge_opts()
     };
     let mp = merge::prepare(&f.shards, &out, &opts).unwrap();
-    let r = merge::execute(&mp, &out, &opts, &mut |_| {}, &mut |_| {}).unwrap();
+    let r = merge::execute(&mp, &out, &opts, &mut |_| {}).unwrap();
     assert!(r.failed.is_empty(), "{:?}", r.failed);
     assert_eq!(r.written, mp.plan.report.union.distinct_hashes);
     assert_eq!(

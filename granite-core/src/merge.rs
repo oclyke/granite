@@ -25,8 +25,6 @@ pub enum OutputLayout {
 
 pub struct MergeOptions {
     pub layout: OutputLayout,
-    pub link: bool,
-    pub dedupe_links: bool,
     pub index_dir: Option<PathBuf>,
     /// Places every source path under this relative directory in the output.
     pub under: Option<Vec<u8>>,
@@ -71,7 +69,6 @@ pub struct Failure {
 #[derive(Debug, Default)]
 pub struct MergeReport {
     pub written: u64,
-    pub linked: u64,
     pub existing: u64,
     pub bytes_written: u64,
     pub failed: Vec<Failure>,
@@ -193,7 +190,6 @@ fn hash_layout_path(hash: &[u8; 32]) -> Vec<u8> {
 
 enum Outcome {
     Written(u64),
-    Linked,
     Existing,
     Failed(String),
 }
@@ -209,14 +205,11 @@ const DEVICE_FLUSH_EVERY: Duration = Duration::from_secs(5);
 
 struct Writer<'a> {
     into: &'a Path,
-    opts: &'a MergeOptions,
     buf: Vec<u8>,
-    warned_cross_device: bool,
     dir_cache: HashMap<PathBuf, HashSet<Vec<u8>>>,
     out_dir: fs::File,
     since_flush: u64,
     last_flush: Instant,
-    log: &'a mut dyn FnMut(&str),
 }
 
 impl Writer<'_> {
@@ -267,10 +260,9 @@ impl Writer<'_> {
         src: &Path,
         hash: &[u8; 32],
         size: u64,
-        twin: Option<&Path>,
     ) -> Outcome {
         let out = self.into.join(bytes_path(out_rel));
-        match self.place_inner(&out, src, hash, size, twin) {
+        match self.place_inner(&out, src, hash, size) {
             Ok(o) => o,
             Err(e) => Outcome::Failed(e.to_string()),
         }
@@ -282,7 +274,6 @@ impl Writer<'_> {
         src: &Path,
         hash: &[u8; 32],
         size: u64,
-        twin: Option<&Path>,
     ) -> std::io::Result<Outcome> {
         let parent = out.parent().unwrap_or(self.into);
         let name = out
@@ -306,40 +297,6 @@ impl Writer<'_> {
             ));
         }
         fs::create_dir_all(parent)?;
-
-        // Same hash already materialised in this output: link to it. Its bytes were
-        // verified when it was written, and a hardlink shares the inode.
-        if let Some(twin) = twin
-            && self.opts.dedupe_links
-            && fs::hard_link(twin, out).is_ok()
-        {
-            self.note_written(parent, name);
-            return Ok(Outcome::Linked);
-        }
-
-        if self.opts.link {
-            let same_device = fs::metadata(src)?.dev() == fs::metadata(parent)?.dev();
-            if same_device {
-                let tmp = tempfile::Builder::new()
-                    .prefix(".granite-tmp.")
-                    .make_in(parent, |p| fs::hard_link(src, p))?;
-                if hash_file(tmp.path(), &mut self.buf)?.0 == *hash {
-                    tmp.persist(out).map_err(|e| e.error)?;
-                    self.note_written(parent, name);
-                    return Ok(Outcome::Linked);
-                }
-                return Ok(Outcome::Failed(format!(
-                    "{} does not hash to {}",
-                    src.display(),
-                    hex::encode(hash)
-                )));
-            } else if !self.warned_cross_device {
-                self.warned_cross_device = true;
-                (self.log)(
-                    "warning: --link requested but source and output are on different devices; copying",
-                );
-            }
-        }
 
         let src_meta = fs::metadata(src)?;
         let tmp = tempfile::NamedTempFile::with_prefix_in(".granite-tmp.", parent)?;
@@ -381,7 +338,6 @@ pub fn execute(
     mp: &MergePlan,
     into: &Path,
     opts: &MergeOptions,
-    log: &mut dyn FnMut(&str),
     progress: &mut dyn FnMut(u64),
 ) -> Result<MergeReport> {
     if mp.blocked_by_collisions(opts.layout) {
@@ -410,14 +366,11 @@ pub fn execute(
     let mut report = MergeReport::default();
     let mut writer = Writer {
         into,
-        opts,
         buf: vec![0u8; BUF_SIZE],
-        warned_cross_device: false,
         dir_cache: HashMap::new(),
         out_dir: fs::File::open(into).at(into)?,
         since_flush: 0,
         last_flush: Instant::now(),
-        log,
     };
 
     // One hash's records, buffered so a copy already held by the output is
@@ -426,11 +379,7 @@ pub fn execute(
         let Some((_, head)) = group.first() else {
             return Ok(());
         };
-        let mut first_out = group
-            .iter()
-            .find(|(i, _)| mp.held(*i))
-            .map(|(_, r)| into.join(bytes_path(&r.path)));
-        let held = first_out.is_some();
+        let held = group.iter().any(|(i, _)| mp.held(*i));
         let mut last_path: Option<&[u8]> = None;
         for (n, (i, rec)) in group.iter().enumerate() {
             if last_path == Some(&rec.path[..]) {
@@ -455,7 +404,6 @@ pub fn execute(
                     &mp.source(*i, &rec.path),
                     &head.hash,
                     head.size,
-                    first_out.as_deref(),
                 )
             };
             match outcome {
@@ -470,11 +418,7 @@ pub fn execute(
                     report.written += 1;
                     report.bytes_written += n;
                 }
-                Outcome::Linked => report.linked += 1,
                 Outcome::Existing => report.existing += 1,
-            }
-            if first_out.is_none() {
-                first_out = Some(into.join(bytes_path(&out_rel)));
             }
             let mut line = Vec::new();
             line_into(&head.hash, head.size, &out_rel, &mut line);

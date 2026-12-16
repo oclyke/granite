@@ -334,7 +334,7 @@ Pairwise overlap is O(N²) in shards. That is fine for N in the tens. If N excee
 print the summary and replica distribution but omit the pairwise matrix unless
 `--pairwise` is given.
 
-### 7.3 `granite merge <TARGET>... --into <DIR> [--layout paths|hash] [--link] [--dry-run]`
+### 7.3 `granite merge <TARGET>... --into <DIR> [--layout paths|hash] [--dry-run]`
 
 Materialises the union. Requires shard roots (not bare index files) for the sources it must
 read bytes from.
@@ -360,10 +360,8 @@ data model is right and it is the safer choice for a pure archive.
 
 Other requirements:
 
-- `--link` uses hardlinks when source and destination are on the same device, falling back
-  to copy with a warning. In `paths` layout, multiple paths for one hash should hardlink to
-  each other when possible even without `--link`; make that `--dedupe-links`, default on,
-  with graceful fallback.
+- Every output file is a copy. Nothing is hardlinked, to the sources or within the output;
+  in `paths` layout, multiple paths for one hash are independent copies.
 - Every write is hash-verified after the fact. A copy whose result does not hash to the
   expected value is an error: leave the temp file, do not rename it into place, report, and
   continue with other files.

@@ -33,10 +33,7 @@ the discovery loud and keeps the output index truthful.
 re-read immediately after writing is served from the page cache and proves
 nothing about the medium, which is the storage layer's job by axiom 4. What
 the hash does prove is that the source bytes matched the index, which is the
-realistic failure (a stale index). Hardlinks created with `--link` are
-re-read because no bytes passed through granite. Dedupe links between paths
-of one hash within the output share an already-verified inode and are not
-re-read.
+realistic failure (a stale index).
 
 **Merged files get a plain `fsync`, with a device-cache flush every 1000
 files or 5 seconds.** std's `sync_all` and `sync_data` both issue
@@ -106,6 +103,4 @@ the merge did not write.
   crate.
 - **Rust edition 2024**, since the toolchain and the existing manifest
   already used it; the spec asked for 2021 or later.
-- **`--dedupe-links`** takes an explicit boolean (`--dedupe-links false`)
-  rather than a `--no-` twin, keeping one flag.
 - **`mtime_nanos`** in hints is signed to represent pre-1970 timestamps.

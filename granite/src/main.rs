@@ -83,12 +83,6 @@ enum Cmd {
         into: PathBuf,
         #[arg(long, value_enum, default_value_t = LayoutArg::Paths)]
         layout: LayoutArg,
-        /// Hardlink from sources on the same device instead of copying
-        #[arg(long)]
-        link: bool,
-        /// Hardlink multiple paths of one hash to each other within the output
-        #[arg(long, default_value_t = true, action = clap::ArgAction::Set, value_name = "BOOL")]
-        dedupe_links: bool,
         /// Print the plan and any collisions; write nothing
         #[arg(long)]
         dry_run: bool,
@@ -226,8 +220,6 @@ fn run(cli: Cli) -> anyhow::Result<u8> {
             targets,
             into,
             layout,
-            link,
-            dedupe_links,
             dry_run,
             index_dir,
             under,
@@ -239,8 +231,6 @@ fn run(cli: Cli) -> anyhow::Result<u8> {
                     LayoutArg::Paths => OutputLayout::Paths,
                     LayoutArg::Hash => OutputLayout::Hash,
                 },
-                link,
-                dedupe_links,
                 index_dir,
                 under: under.map(|u| u.as_os_str().as_bytes().to_vec()),
                 pairwise: pairwise.then_some(true),
@@ -277,16 +267,14 @@ fn run(cli: Cli) -> anyhow::Result<u8> {
                 &mp,
                 &into,
                 &opts,
-                &mut |m| bar.suspend(|| eprintln!("{m}")),
                 &mut |_| bar.inc(1),
             )?;
             bar.finish_and_clear();
             writeln!(
                 out,
-                "wrote {} files ({} bytes), linked {}, already present {}, failed {}",
+                "wrote {} files ({} bytes), already present {}, failed {}",
                 r.written,
                 r.bytes_written,
-                r.linked,
                 r.existing,
                 r.failed.len()
             )?;
