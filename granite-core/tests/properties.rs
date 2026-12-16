@@ -44,6 +44,7 @@ fn do_scan(root: &Path, force: bool) -> Vec<u8> {
 fn merge_opts() -> MergeOptions {
     MergeOptions {
         layout: OutputLayout::Paths,
+        allow_duplicates: true,
         index_dir: None,
         under: None,
         pairwise: None,
@@ -395,6 +396,49 @@ fn collisions_block_paths_layout_with_locations() {
     assert!(!mp.blocked_by_collisions(OutputLayout::Hash));
     let r = merge::execute(&mp, &out, &hashed, &mut |_| {}).unwrap();
     assert!(r.failed.is_empty(), "{:?}", r.failed);
+}
+
+#[test]
+fn duplicates_block_paths_layout_unless_allowed() {
+    let f = fixture();
+    let out = f.base.join("out");
+    let refuse = MergeOptions {
+        allow_duplicates: false,
+        ..merge_opts()
+    };
+    let mp = merge::prepare(&f.shards, &out, &refuse).unwrap();
+    // jpeg-one, the empty file, and the NFC/NFD pair; notes.txt shares one path.
+    assert_eq!(mp.plan.report.duplicates, 3);
+    let mut groups = Vec::new();
+    mp.for_each_duplicate(|_, claims| -> granite_core::Result<()> {
+        groups.push(
+            claims
+                .iter()
+                .map(|(_, r)| r.path.clone())
+                .collect::<Vec<_>>(),
+        );
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(groups.len(), 3);
+    assert!(groups.contains(&vec![
+        b"zero/a".to_vec(),
+        b"zero/b".to_vec(),
+        b"zero/c".to_vec()
+    ]));
+    assert!(mp.blocked_by_duplicates(&refuse));
+    assert!(merge::execute(&mp, &out, &refuse, &mut |_| {}).is_err());
+    assert!(!out.exists());
+
+    let hashed = MergeOptions {
+        layout: OutputLayout::Hash,
+        ..refuse
+    };
+    assert!(
+        !merge::prepare(&f.shards, &out, &hashed)
+            .unwrap()
+            .blocked_by_duplicates(&hashed)
+    );
 }
 
 #[test]

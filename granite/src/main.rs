@@ -83,6 +83,9 @@ enum Cmd {
         into: PathBuf,
         #[arg(long, value_enum, default_value_t = LayoutArg::Paths)]
         layout: LayoutArg,
+        /// Write content held at more than one path once per path instead of refusing
+        #[arg(long, env = "GRANITE_ALLOW_DUPLICATE_FILES", value_parser = clap::builder::FalseyValueParser::new())]
+        allow_duplicates: bool,
         /// Print the plan and any collisions; write nothing
         #[arg(long)]
         dry_run: bool,
@@ -220,6 +223,7 @@ fn run(cli: Cli) -> anyhow::Result<u8> {
             targets,
             into,
             layout,
+            allow_duplicates,
             dry_run,
             index_dir,
             under,
@@ -231,6 +235,7 @@ fn run(cli: Cli) -> anyhow::Result<u8> {
                     LayoutArg::Paths => OutputLayout::Paths,
                     LayoutArg::Hash => OutputLayout::Hash,
                 },
+                allow_duplicates,
                 index_dir,
                 under: under.map(|u| u.as_os_str().as_bytes().to_vec()),
                 pairwise: pairwise.then_some(true),
@@ -243,16 +248,31 @@ fn run(cli: Cli) -> anyhow::Result<u8> {
                 if mp.blocked_by_collisions(opts.layout) {
                     print_collisions(&mut out, &mp)?;
                 }
+                if mp.blocked_by_duplicates(&opts) {
+                    print_duplicates(&mut out, &mp)?;
+                }
                 return Ok(0);
             }
-            if mp.blocked_by_collisions(opts.layout) {
-                let mut err = std::io::stderr().lock();
+            let collisions = mp.blocked_by_collisions(opts.layout);
+            let duplicates = mp.blocked_by_duplicates(&opts);
+            let mut err = std::io::stderr().lock();
+            if collisions {
                 writeln!(
                     err,
                     "error: {} paths are claimed by more than one file; nothing was written",
                     mp.plan.collisions.count()
                 )?;
                 print_collisions(&mut err, &mp)?;
+            }
+            if duplicates {
+                writeln!(
+                    err,
+                    "error: {} files are held at more than one path; nothing was written",
+                    mp.plan.report.duplicates
+                )?;
+                print_duplicates(&mut err, &mp)?;
+            }
+            if collisions || duplicates {
                 return Ok(1);
             }
             let u = &mp.plan.report.union;
@@ -263,12 +283,7 @@ fn run(cli: Cli) -> anyhow::Result<u8> {
                     OutputLayout::Hash => u.distinct_hashes,
                 }),
             );
-            let r = merge::execute(
-                &mp,
-                &into,
-                &opts,
-                &mut |_| bar.inc(1),
-            )?;
+            let r = merge::execute(&mp, &into, &opts, &mut |_| bar.inc(1))?;
             bar.finish_and_clear();
             writeln!(
                 out,
@@ -444,6 +459,14 @@ fn print_plan(out: &mut impl Write, r: &PlanReport, samples: bool) -> std::io::R
             )?;
         }
     }
+    writeln!(out)?;
+    writeln!(out, "duplicate files: {}", r.duplicates)?;
+    if r.duplicates > 0 {
+        writeln!(
+            out,
+            "  files held at more than one path; merge --layout paths refuses unless --allow-duplicates"
+        )?;
+    }
     Ok(())
 }
 
@@ -471,4 +494,24 @@ fn print_collisions(out: &mut impl Write, mp: &MergePlan) -> anyhow::Result<()> 
         }
     }
     Ok(())
+}
+
+/// Every file held at more than one path, and where each copy lives.
+fn print_duplicates(out: &mut impl Write, mp: &MergePlan) -> anyhow::Result<()> {
+    writeln!(out)?;
+    writeln!(
+        out,
+        "resolve by keeping one copy of each file and running `granite scan` on the shards changed, or pass --allow-duplicates, or use --layout hash:"
+    )?;
+    mp.for_each_duplicate(|hash, claims| -> anyhow::Result<()> {
+        writeln!(out, "  {}", hex_encode(hash))?;
+        for (i, rec) in claims {
+            writeln!(
+                out,
+                "      {}",
+                pathenc::display(mp.source(*i, &rec.path).as_os_str().as_bytes())
+            )?;
+        }
+        Ok(())
+    })
 }

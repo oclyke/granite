@@ -109,6 +109,8 @@ pub struct PlanReport {
     pub replicas: Vec<ReplicaBucket>,
     pub pairwise: Option<Vec<PairOverlap>>,
     pub collisions: CollisionStats,
+    /// Hashes held at more than one path.
+    pub duplicates: u64,
 }
 
 /// One record of the collision spill: encoded path, hash, shard index.
@@ -333,6 +335,8 @@ pub fn plan(inputs: &[Input], opts: &PlanOptions) -> Result<Plan> {
     let mut group: Option<([u8; 32], u64, usize)> = None;
     let mut members: Vec<usize> = Vec::new();
     let mut last_path: Option<Vec<u8>> = None;
+    let mut group_paths = 0u64;
+    let mut duplicates = 0u64;
 
     let mut close_group = |members: &mut Vec<usize>, size: u64, shards: &mut Vec<ShardStats>| {
         members.sort_unstable();
@@ -383,6 +387,7 @@ pub fn plan(inputs: &[Input], opts: &PlanOptions) -> Result<Plan> {
                 close_group(&mut members, size, &mut shards);
                 group = Some((rec.hash, rec.size, idx));
                 last_path = None;
+                group_paths = 0;
             }
             None => group = Some((rec.hash, rec.size, idx)),
         }
@@ -391,6 +396,10 @@ pub fn plan(inputs: &[Input], opts: &PlanOptions) -> Result<Plan> {
         // distinct pairs.
         if last_path.as_deref() != Some(&rec.path[..]) {
             union.materialised_paths += 1;
+            group_paths += 1;
+            if group_paths == 2 {
+                duplicates += 1;
+            }
             last_path = Some(rec.path.clone());
         }
         let mut line = pathenc::encode(&rec.path);
@@ -435,6 +444,7 @@ pub fn plan(inputs: &[Input], opts: &PlanOptions) -> Result<Plan> {
             count: collisions.count(),
             sample,
         },
+        duplicates,
     };
     Ok(Plan { report, collisions })
 }

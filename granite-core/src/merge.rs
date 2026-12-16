@@ -25,6 +25,7 @@ pub enum OutputLayout {
 
 pub struct MergeOptions {
     pub layout: OutputLayout,
+    pub allow_duplicates: bool,
     pub index_dir: Option<PathBuf>,
     /// Places every source path under this relative directory in the output.
     pub under: Option<Vec<u8>>,
@@ -48,6 +49,37 @@ impl MergePlan {
     /// path collisions.
     pub fn blocked_by_collisions(&self, layout: OutputLayout) -> bool {
         layout == OutputLayout::Paths && !self.plan.collisions.is_empty()
+    }
+
+    /// Content held at more than one path blocks the `paths` layout unless
+    /// allowed, since it would be written once per path. The `hash` layout
+    /// stores each content once.
+    pub fn blocked_by_duplicates(&self, opts: &MergeOptions) -> bool {
+        opts.layout == OutputLayout::Paths
+            && !opts.allow_duplicates
+            && self.plan.report.duplicates > 0
+    }
+
+    /// Calls `f` for every hash held at more than one output path, with each
+    /// input and record claiming it in path order.
+    pub fn for_each_duplicate<E: From<Error>>(
+        &self,
+        mut f: impl FnMut(&[u8; 32], &[(usize, Record)]) -> std::result::Result<(), E>,
+    ) -> std::result::Result<(), E> {
+        let mut emit = |g: &[(usize, Record)]| match g {
+            [(_, first), .., (_, last)] if first.path != last.path => f(&first.hash, g),
+            _ => Ok(()),
+        };
+        let mut stream = plan::MergeStream::open(&self.inputs)?;
+        let mut group: Vec<(usize, Record)> = Vec::new();
+        while let Some(item) = stream.next()? {
+            if group.first().is_some_and(|(_, r)| r.hash != item.1.hash) {
+                emit(&group)?;
+                group.clear();
+            }
+            group.push(item);
+        }
+        emit(&group)
     }
 
     /// Where input `idx`'s file for an output path lives.
@@ -254,13 +286,7 @@ impl Writer<'_> {
         }
     }
 
-    fn place(
-        &mut self,
-        out_rel: &[u8],
-        src: &Path,
-        hash: &[u8; 32],
-        size: u64,
-    ) -> Outcome {
+    fn place(&mut self, out_rel: &[u8], src: &Path, hash: &[u8; 32], size: u64) -> Outcome {
         let out = self.into.join(bytes_path(out_rel));
         match self.place_inner(&out, src, hash, size) {
             Ok(o) => o,
@@ -346,6 +372,12 @@ pub fn execute(
             mp.plan.collisions.count()
         )));
     }
+    if mp.blocked_by_duplicates(opts) {
+        return Err(Error::Usage(format!(
+            "{} files are held at more than one path; resolve them or allow duplicates before merging",
+            mp.plan.report.duplicates
+        )));
+    }
     let out_layout = Layout::in_shard(into);
     fs::create_dir_all(&out_layout.dir).at(&out_layout.dir)?;
     let mut out_index = Sorter::new(&out_layout.dir, opts.sort_budget).at(&out_layout.dir)?;
@@ -399,12 +431,7 @@ pub fn execute(
             let outcome = if mine {
                 Outcome::Existing
             } else {
-                writer.place(
-                    &out_rel,
-                    &mp.source(*i, &rec.path),
-                    &head.hash,
-                    head.size,
-                )
+                writer.place(&out_rel, &mp.source(*i, &rec.path), &head.hash, head.size)
             };
             match outcome {
                 Outcome::Failed(reason) => {

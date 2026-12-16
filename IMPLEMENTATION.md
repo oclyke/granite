@@ -340,8 +340,9 @@ Materialises the union. Requires shard roots (not bare index files) for the sour
 read bytes from.
 
 **Layout `paths` (default).** Every `(hash, path)` pair in the union is emitted at `path`
-under `DIR`. One hash appearing at five paths produces five entries — cheap by axiom 1, and
-it is the only rule that requires no preference between paths.
+under `DIR`. A hash held at more than one path refuses the merge, like a collision, unless
+`--allow-duplicates` (env `GRANITE_ALLOW_DUPLICATE_FILES`) is given; then each path gets an
+independent copy. Either way granite never prefers one path over another.
 
 Path collision rule, when a single path is claimed by more than one hash:
 

@@ -90,6 +90,8 @@ path collisions: 1
   2014/notes.txt
       18ff5e4a…  /mnt/drive-a/2014/notes.txt
       e3d6cfa0…  ~/granite-indexes/DVD_2014.index/2014/notes.txt
+
+duplicate files: 0
 ```
 
 "Only here" is the number you cannot afford to lose. `--json` emits the same
@@ -99,8 +101,14 @@ data as one object. Above 50 shards the pairwise matrix is skipped unless
 ### `granite merge <TARGET>... --into <DIR>`
 
 Materialises the union. Every `(hash, path)` pair in the inputs is written
-at `path` under `DIR`; a hash with five paths produces five independent
-copies. `--layout hash` stores each content once.
+at `path` under `DIR`.
+
+When one file is held at more than one path, merge writes nothing and lists
+every copy with its location, the same way it handles collisions. Keep one copy
+and rescan, pass `--allow-duplicates` (or set `GRANITE_ALLOW_DUPLICATE_FILES=1`)
+to write an independent copy at each path, or use `--layout hash`, which stores
+each content once. Empty files all share one hash, so two of them count as a
+duplicate.
 
 ```
 $ granite merge /mnt/drive-a /mnt/drive-b --into /tank/photos
@@ -133,7 +141,7 @@ is reported and left as a temp file; the merge continues and exits 3. A
 re-run skips anything already present and correct, so a crashed merge is
 resumed by running it again.
 
-`--dry-run` prints the plan, and the collision list if any, and writes nothing. `--layout hash`
+`--dry-run` prints the plan, the collision and duplicate lists if any, and writes nothing. `--layout hash`
 writes each distinct content once at `objects/<xx>/<hash>` with a
 `.granite/paths` index mapping hashes to their paths; nothing can collide.
 
