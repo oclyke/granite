@@ -141,6 +141,14 @@ is reported and left in `.granite/tmp/`; the merge continues and exits 3. A
 re-run skips anything already present and correct, so a crashed merge is
 resumed by running it again.
 
+Nothing is written outside `DIR` or over granite's own files. A file is also
+reported, and the merge exits 3, when a folder on its way is a symlink, when
+the filesystem would fold its path onto one spelled differently (`Photos/`
+onto `photos/`), or when a source's index places it under `.granite/`.
+
+Only one `scan` or `merge` writes a shard's index at a time. A second one
+waits for the first and then takes its result into account.
+
 `--dry-run` prints the plan, the collision and duplicate lists if any, and writes nothing. `--layout hash`
 writes each distinct content once at `objects/<xx>/<hash>`; nothing can
 collide, and the source paths are not kept.

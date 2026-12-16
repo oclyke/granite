@@ -15,7 +15,7 @@ use crate::hex;
 use crate::index::{IndexWriter, Record, line_into};
 use crate::pathenc;
 use crate::plan::{self, Input, Plan, PlanOptions};
-use crate::shard::Layout;
+use crate::shard::{GRANITE_DIR, Layout};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OutputLayout {
@@ -37,9 +37,11 @@ pub struct MergePlan {
     pub plan: Plan,
     roots: Vec<PathBuf>,
     inputs: Vec<Input>,
-    /// Input 0 is the output's own existing index. Its files are already in
-    /// place, and index 0 sorts it first among records with identical lines.
-    target: bool,
+    /// The output's own index, when it has one. It is input 0: its files are
+    /// already in place, and index 0 sorts it first among records with
+    /// identical lines. Held open so that `execute` can tell whether it was
+    /// replaced after this plan read it.
+    target: Option<fs::File>,
 }
 
 impl MergePlan {
@@ -88,7 +90,36 @@ impl MergePlan {
     }
 
     fn held(&self, idx: usize) -> bool {
-        self.target && idx == 0
+        self.target.is_some() && idx == 0
+    }
+
+    /// Whether the output's index is still the file this plan read. Every
+    /// writer replaces the index by rename, so the same file has the same
+    /// contents.
+    fn current(&self, index: &Path) -> bool {
+        match (&self.target, fs::metadata(index)) {
+            (Some(read), Ok(now)) => read
+                .metadata()
+                .is_ok_and(|then| (then.dev(), then.ino()) == (now.dev(), now.ino())),
+            (None, Err(_)) => true,
+            _ => false,
+        }
+    }
+
+    fn refuse_blocked(&self, opts: &MergeOptions) -> Result<()> {
+        if self.blocked_by_collisions(opts.layout) {
+            return Err(Error::Usage(format!(
+                "{} paths are claimed by more than one file; resolve them before merging",
+                self.plan.collisions.count()
+            )));
+        }
+        if self.blocked_by_duplicates(opts) {
+            return Err(Error::Usage(format!(
+                "{} files are held at more than one path; resolve them or allow duplicates before merging",
+                self.plan.report.duplicates
+            )));
+        }
+        Ok(())
     }
 }
 
@@ -147,10 +178,14 @@ pub fn prepare(roots: &[PathBuf], into: &Path, opts: &MergeOptions) -> Result<Me
         }
     };
     let out = Layout::in_shard(into);
-    let target = out.index.is_file();
+    let target = if out.index.is_file() {
+        Some(fs::File::open(&out.index).at(&out.index)?)
+    } else {
+        None
+    };
     let mut all_roots = Vec::with_capacity(roots.len() + 1);
     let mut inputs = Vec::with_capacity(roots.len() + 1);
-    if target {
+    if target.is_some() {
         all_roots.push(into.to_path_buf());
         inputs.push(Input {
             label: into.display().to_string(),
@@ -166,7 +201,7 @@ pub fn prepare(roots: &[PathBuf], into: &Path, opts: &MergeOptions) -> Result<Me
             )));
         }
         let root_c = fs::canonicalize(root).at(root)?;
-        if target && root_c == into_c {
+        if target.is_some() && root_c == into_c {
             continue;
         }
         if into_c.starts_with(&root_c) || root_c.starts_with(&into_c) {
@@ -221,6 +256,8 @@ enum Outcome {
 /// Directory listings cached for the alias check; cleared wholesale when full.
 const DIR_CACHE_LIMIT: usize = 4096;
 
+const ALIASED: &str = "the filesystem maps this name onto an existing entry spelled differently (case or Unicode normalisation); not written";
+
 /// Flush cadence. Each file gets a plain fsync before its rename; this often,
 /// the folders that gained entries are fsynced and the drive's own cache is
 /// flushed, so a power loss can only take back a bounded number of renames.
@@ -235,6 +272,9 @@ struct Writer<'a> {
     tmp_dir: PathBuf,
     buf: Vec<u8>,
     dir_cache: HashMap<PathBuf, HashSet<Vec<u8>>>,
+    /// Folders known to be real directories under their exact names, all the
+    /// way up to the output. Cleared like `dir_cache`.
+    sound: HashSet<PathBuf>,
     out_dir: fs::File,
     /// Folders that gained an entry or a subfolder since the last flush. The
     /// final flush precedes the index write, so the index never lists a file
@@ -283,22 +323,59 @@ impl Writer<'_> {
         Ok(self.dir_cache[parent].contains(name))
     }
 
-    fn note_written(&mut self, parent: &Path, name: &[u8]) {
+    fn note_entry(&mut self, parent: &Path, name: &[u8]) {
         if let Some(names) = self.dir_cache.get_mut(parent) {
             names.insert(name.to_vec());
         }
-        // Ancestors too, since `create_dir_all` may have made any of them. A
-        // folder already in the set has its ancestors in it as well.
-        let mut dir = Some(parent);
-        while let Some(d) = dir
-            && self.dirty.insert(d.to_path_buf())
-            && d != self.into
-        {
-            dir = d.parent();
+        self.dirty.insert(parent.to_path_buf());
+    }
+
+    /// Makes `dir` and its missing ancestors one name at a time, refusing a
+    /// symlink or an aliased spelling anywhere on the way instead of following
+    /// it: the file would land outside the output, or at a path other than the
+    /// one the index records.
+    fn make_dirs(&mut self, dir: &Path) -> std::io::Result<Option<&'static str>> {
+        if dir == self.into || self.sound.contains(dir) {
+            return Ok(None);
         }
+        let parent = dir.parent().unwrap_or(self.into);
+        if let Some(refusal) = self.make_dirs(parent)? {
+            return Ok(Some(refusal));
+        }
+        let name = dir
+            .file_name()
+            .map(|n| n.as_encoded_bytes())
+            .unwrap_or_default();
+        match fs::symlink_metadata(dir) {
+            Ok(meta) => {
+                if !self.listed(parent, name)? {
+                    return Ok(Some(ALIASED));
+                }
+                if !meta.is_dir() {
+                    return Ok(Some(
+                        "a folder on the way is a symlink or a file; not written",
+                    ));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                fs::create_dir(dir)?;
+                self.note_entry(parent, name);
+            }
+            Err(e) => return Err(e),
+        }
+        if self.sound.len() >= DIR_CACHE_LIMIT {
+            self.sound.clear();
+        }
+        self.sound.insert(dir.to_path_buf());
+        Ok(None)
     }
 
     fn place(&mut self, out_rel: &[u8], src: &Path, hash: &[u8; 32], size: u64) -> Outcome {
+        // `scan` never indexes granite's own files, but nothing stops an index
+        // from naming them.
+        if out_rel.split(|&b| b == b'/').next() == Some(GRANITE_DIR.as_bytes()) {
+            return Outcome::Failed("is among granite's own files; not written".into());
+        }
         let out = self.into.join(bytes_path(out_rel));
         match self.place_inner(&out, src, hash, size) {
             Ok(o) => o,
@@ -318,11 +395,12 @@ impl Writer<'_> {
             .file_name()
             .map(|n| n.as_encoded_bytes())
             .unwrap_or_default();
+        if let Some(refusal) = self.make_dirs(parent)? {
+            return Ok(Outcome::Failed(refusal.into()));
+        }
         if let Ok(meta) = fs::symlink_metadata(out) {
             if !self.listed(parent, name)? {
-                return Ok(Outcome::Failed(
-                    "the filesystem maps this name onto an existing entry spelled differently (case or Unicode normalisation); not written".into(),
-                ));
+                return Ok(Outcome::Failed(ALIASED.into()));
             }
             if !meta.is_file() {
                 return Ok(Outcome::Failed("exists and is not a regular file".into()));
@@ -334,7 +412,6 @@ impl Writer<'_> {
                 "exists with different content; not overwritten".into(),
             ));
         }
-        fs::create_dir_all(parent)?;
 
         let src_meta = fs::metadata(src)?;
         let tmp = tempfile::NamedTempFile::new_in(&self.tmp_dir)?;
@@ -361,7 +438,7 @@ impl Writer<'_> {
         }
         fsutil::fsync(file)?;
         tmp.persist(out).map_err(|e| e.error)?;
-        self.note_written(parent, name);
+        self.note_entry(parent, name);
         self.flushed_write()?;
         Ok(Outcome::Written(n))
     }
@@ -378,20 +455,21 @@ pub fn execute(
     opts: &MergeOptions,
     progress: &mut dyn FnMut(u64),
 ) -> Result<MergeReport> {
-    if mp.blocked_by_collisions(opts.layout) {
-        return Err(Error::Usage(format!(
-            "{} paths are claimed by more than one file; resolve them before merging",
-            mp.plan.collisions.count()
-        )));
-    }
-    if mp.blocked_by_duplicates(opts) {
-        return Err(Error::Usage(format!(
-            "{} files are held at more than one path; resolve them or allow duplicates before merging",
-            mp.plan.report.duplicates
-        )));
-    }
+    mp.refuse_blocked(opts)?;
     let out_layout = Layout::in_shard(into);
     fs::create_dir_all(&out_layout.dir).at(&out_layout.dir)?;
+    let _lock = fsutil::lock(&out_layout.lock).at(&out_layout.lock)?;
+    // The plan was made before the lock was held. If a merge or scan this one
+    // waited for has replaced the output's index since, plan again.
+    let replanned;
+    let mp = if mp.current(&out_layout.index) {
+        mp
+    } else {
+        let sources = &mp.roots[usize::from(mp.target.is_some())..];
+        replanned = prepare(sources, into, opts)?;
+        replanned.refuse_blocked(opts)?;
+        &replanned
+    };
     let mut out_index = Sorter::new(&out_layout.dir, opts.sort_budget).at(&out_layout.dir)?;
     let tmp_dir = out_layout.dir.join("tmp");
     fs::create_dir_all(&tmp_dir).at(&tmp_dir)?;
@@ -402,6 +480,7 @@ pub fn execute(
         tmp_dir,
         buf: vec![0u8; BUF_SIZE],
         dir_cache: HashMap::new(),
+        sound: HashSet::new(),
         out_dir: fs::File::open(into).at(into)?,
         dirty: HashSet::new(),
         since_flush: 0,

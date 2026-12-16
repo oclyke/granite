@@ -49,3 +49,23 @@ pub(crate) fn flush_device(file: &File) -> io::Result<()> {
         rustix::fs::fsync(file).map_err(io::Error::from)
     }
 }
+
+/// Takes the exclusive lock that every writer of a shard's index holds, so
+/// that none builds an index from a state another is changing. Waits for the
+/// holder, saying so once.
+pub(crate) fn lock(path: &Path) -> io::Result<File> {
+    use rustix::fs::{FlockOperation, flock};
+    let file = File::options().create(true).append(true).open(path)?;
+    match flock(&file, FlockOperation::NonBlockingLockExclusive) {
+        Ok(()) => {}
+        Err(rustix::io::Errno::WOULDBLOCK) => {
+            eprintln!(
+                "waiting for another granite to finish with {}",
+                path.display()
+            );
+            flock(&file, FlockOperation::LockExclusive)?;
+        }
+        Err(e) => return Err(e.into()),
+    }
+    Ok(file)
+}

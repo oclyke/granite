@@ -14,6 +14,7 @@ pub struct Layout {
     pub meta: PathBuf,
     pub journal: PathBuf,
     pub skipped: PathBuf,
+    pub lock: PathBuf,
 }
 
 impl Layout {
@@ -25,6 +26,7 @@ impl Layout {
             meta: dir.join("scan.meta"),
             journal: dir.join("scan.journal"),
             skipped: dir.join("skipped"),
+            lock: dir.join("lock"),
             dir,
         }
     }
@@ -36,6 +38,7 @@ impl Layout {
             meta: dir.join(format!("{name}.scan.meta")),
             journal: dir.join(format!("{name}.scan.journal")),
             skipped: dir.join(format!("{name}.skipped")),
+            lock: dir.join(format!("{name}.lock")),
             dir: dir.to_path_buf(),
         }
     }

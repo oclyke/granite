@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use crate::error::{IoContext, Result};
 use crate::extsort::Sorter;
-use crate::fsutil::{fsync_dir, write_atomic};
+use crate::fsutil::{self, fsync_dir, write_atomic};
 use crate::header::Header;
 use crate::hints::{self, Hints};
 use crate::index::{IndexWriter, line_into};
@@ -42,6 +42,7 @@ pub fn scan(
     let started_at = rfc3339_now();
     let layout = Layout::resolve(root, opts.index_dir.as_deref(), opts.name.as_deref()).at(root)?;
     fs::create_dir_all(&layout.dir).at(&layout.dir)?;
+    let _lock = fsutil::lock(&layout.lock).at(&layout.lock)?;
 
     let mut done = HashSet::new();
     let mut resume_at = None;

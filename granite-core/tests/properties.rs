@@ -493,6 +493,64 @@ fn stale_source_leaves_partial_copy_outside_the_tree() {
 }
 
 #[test]
+fn merge_writes_only_where_its_index_says() {
+    let dir = tempfile::tempdir().unwrap();
+    let (a, b) = (dir.path().join("a"), dir.path().join("b"));
+    tree(&a, &[(b"photos/x", b"one")]);
+    // On a case-folding filesystem `Photos` resolves to the folder `a` made.
+    tree(
+        &b,
+        &[
+            (b"Photos/y", b"two"),
+            (b"link/escaped", b"three"),
+            (b"own/x", b"four"),
+        ],
+    );
+    do_scan(&a, true);
+    do_scan(&b, true);
+    let index = b.join(".granite/index");
+    let forged = fs::read_to_string(&index)
+        .unwrap()
+        .replace("own/x", ".granite/x");
+    fs::write(&index, forged).unwrap();
+    fs::rename(b.join("own/x"), b.join(".granite/x")).unwrap();
+
+    let (out, outside) = (dir.path().join("out"), dir.path().join("outside"));
+    fs::create_dir_all(&out).unwrap();
+    fs::create_dir_all(&outside).unwrap();
+    std::os::unix::fs::symlink(&outside, out.join("link")).unwrap();
+    let opts = merge_opts();
+    let mp = merge::prepare(&[a, b], &out, &opts).unwrap();
+    merge::execute(&mp, &out, &opts, &mut |_| {}).unwrap();
+
+    assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
+    assert!(!out.join(".granite/x").exists());
+    assert!(do_verify(&out).is_clean());
+}
+
+#[test]
+fn merges_into_one_output_at_once_are_both_indexed() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("out");
+    let roots = ["a", "b"].map(|name| {
+        let root = dir.path().join(name);
+        for i in 0..300 {
+            let file = format!("{name}/{i}");
+            tree(&root, &[(file.as_bytes(), file.as_bytes())]);
+        }
+        do_scan(&root, true);
+        root
+    });
+    std::thread::scope(|s| {
+        for root in &roots {
+            s.spawn(|| do_merge(std::slice::from_ref(root), &out));
+        }
+    });
+    assert_eq!(records(&out.join(".granite/index")).len(), 600);
+    assert!(do_verify(&out).is_clean());
+}
+
+#[test]
 fn layouts_mix_in_one_output() {
     let f = fixture();
     let hash = MergeOptions {

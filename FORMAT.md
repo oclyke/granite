@@ -18,11 +18,12 @@ Per shard, in a `.granite/` directory at the shard root:
 | `.granite/scan.journal` | present only during, or after a failed, scan | no |
 | `.granite/skipped` | log of entries the scan could not index | no (informational) |
 | `.granite/tmp/` | merge's copies in progress, and failed copies kept for inspection | no |
+| `.granite/lock` | empty; held with `flock` by a running `scan` or `merge` so that only one writes the index at a time | no |
 
 With an external index directory (`--index-dir DIR --name NAME`) the same
 files are `DIR/NAME.index`, `DIR/NAME.hints`, `DIR/NAME.scan.meta`,
-`DIR/NAME.scan.journal`, `DIR/NAME.skipped`. Nothing about any file's
-*content* depends on where it is stored.
+`DIR/NAME.scan.journal`, `DIR/NAME.skipped`, `DIR/NAME.lock`. Nothing about
+any file's *content* depends on where it is stored.
 
 `NAME` defaults to the shard directory's basename with every byte outside
 `[A-Za-z0-9._-]` replaced by `_`, or `shard` if that leaves nothing.

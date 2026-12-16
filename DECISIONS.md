@@ -35,6 +35,25 @@ accepting an existing file, and otherwise reports the entry (exit 3) without
 writing. Discovery at merge time is what the spec asks for; this just makes
 the discovery loud and keeps the output index truthful.
 
+**Folders are made one name at a time and never followed.** Creating a
+file's folders in one call resolves whatever is on the way: `Photos/y` merged
+into an output holding `photos/` lands in `photos/` while the index says
+`Photos/`, and a symlink where a folder should be takes the file outside the
+output. Merge checks each folder's exact name and type before using or
+creating it, and reports the file (exit 3) rather than write through an alias
+or a symlink.
+
+**A source index cannot place files in the output's `.granite/`.** `scan`
+never lists granite's own files, but an index is a text file and can name
+anything. Such a record is reported (exit 3) and not written.
+
+**One writer of an index at a time.** The spec says nothing about two
+commands running at once. Unguarded, two merges into one directory each write
+an index of their own files only, and the later one wins. `scan` and `merge`
+hold an exclusive `flock` on `.granite/lock` while they work, and a second
+one waits. A merge plans before it locks, so that a refused merge writes
+nothing, and plans again if the output's index was replaced while it waited.
+
 **Copy verification hashes the stream as it is written, not a re-read.** A
 re-read immediately after writing is served from the page cache and proves
 nothing about the medium, which is the storage layer's job by axiom 4. What
@@ -111,3 +130,33 @@ the merge did not write.
 - **Rust edition 2024**, since the toolchain and the existing manifest
   already used it; the spec asked for 2021 or later.
 - **`mtime_nanos`** in hints is signed to represent pre-1970 timestamps.
+
+## Declined
+
+**Incremental merge through a server.** The idea was to add files to a shard
+without first staging them as a shard: a process holding the output's index
+in memory, saying which files it lacks and taking them one at a time, reached
+over ssh. A prototype against 9e74104 (the index in memory behind a lock,
+merge rebuilt on it, a wire protocol and a `serve` command) passed every
+existing test and wrote byte-identical indexes. It was measured in December
+2026 and not adopted:
+
+- **Nothing in use got faster.** Merging 20,000 files took 5.2 s either way.
+  Adding one file to a shard of 50,000 records went from 0.15 s to 0.08 s.
+- **It was not incremental across runs.** Every process still loaded and
+  rewrote the whole index (3.1 s and 2.6 s at five million records). Only a
+  process that stays open would get the per-file cost of about 1 ms, and no
+  caller is one.
+- **It held the output's index in RAM,** 225 bytes per record, against the
+  spec's "do not assume the index fits in RAM".
+- **It was a quarter more code:** 1,402 lines added and 336 removed on 4,501,
+  with a wire format to keep compatible while the index format itself is
+  still version 0, and a server that reads another machine's input.
+- **Staging turned out to be cheap.** The cross-machine case in real use is a
+  small daily `rsync` into a folder that the importer has to read anyway.
+
+The work did find four defects in merge, all present since the first
+implementation: aliased folders, symlinked folders, `.granite/` paths and
+concurrent writers, each covered above. Fixing those was worth more than the
+feature. Reopen this when a long-lived process needs to write many small
+files into a large shard.
