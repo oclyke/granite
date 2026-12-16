@@ -3,7 +3,7 @@ members = ["granite-core", "granite"]
 resolver = "3"
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/oclyke/granite"
@@ -13,7 +13,7 @@ anyhow = "1.0.104"
 assert_cmd = "2.2.2"
 blake3 = { version = "1.8.7", features = ["rayon"] }
 clap = { version = "4.6.6", features = ["derive", "env"] }
-granite-core = { path = "granite-core", version = "0.1.0" }
+granite-core = { path = "granite-core", version = "0.2.0" }
 indicatif = "0.18.6"
 proptest = "1.11.0"
 rustix = { version = "1.1.4", features = ["fs"] }
