@@ -12,7 +12,7 @@ use crate::extsort::Sorter;
 use crate::fsutil::{self, fsync_dir, write_atomic};
 use crate::hash::{BUF_SIZE, copy_hashing, hash_file};
 use crate::hex;
-use crate::index::{IndexReader, IndexWriter, Record, line_into};
+use crate::index::{IndexWriter, Record, line_into};
 use crate::pathenc;
 use crate::plan::{self, Input, Plan, PlanOptions};
 use crate::shard::Layout;
@@ -151,14 +151,6 @@ pub fn prepare(roots: &[PathBuf], into: &Path, opts: &MergeOptions) -> Result<Me
     let mut all_roots = Vec::with_capacity(roots.len() + 1);
     let mut inputs = Vec::with_capacity(roots.len() + 1);
     if target {
-        let hashed = out.dir.join("paths").is_file();
-        if hashed != (opts.layout == OutputLayout::Hash) {
-            return Err(Error::Usage(format!(
-                "{} already holds a merge in the {} layout; merge into it with the same --layout",
-                into.display(),
-                if hashed { "hash" } else { "paths" }
-            )));
-        }
         all_roots.push(into.to_path_buf());
         inputs.push(Input {
             label: into.display().to_string(),
@@ -229,17 +221,25 @@ enum Outcome {
 /// Directory listings cached for the alias check; cleared wholesale when full.
 const DIR_CACHE_LIMIT: usize = 4096;
 
-/// Device-cache flush cadence. Each file gets a plain fsync before its rename;
-/// the drive's own cache is flushed this often so a power loss can only take
-/// back a bounded number of already-renamed files.
+/// Flush cadence. Each file gets a plain fsync before its rename; this often,
+/// the folders that gained entries are fsynced and the drive's own cache is
+/// flushed, so a power loss can only take back a bounded number of renames.
 const DEVICE_FLUSH_EVERY_FILES: u64 = 1000;
 const DEVICE_FLUSH_EVERY: Duration = Duration::from_secs(5);
 
 struct Writer<'a> {
     into: &'a Path,
+    /// Copies are staged here, not beside their destination, so the output's
+    /// folders only ever gain entries (and can be made append-only). It is
+    /// inside the output, so the rename into place stays on one filesystem.
+    tmp_dir: PathBuf,
     buf: Vec<u8>,
     dir_cache: HashMap<PathBuf, HashSet<Vec<u8>>>,
     out_dir: fs::File,
+    /// Folders that gained an entry or a subfolder since the last flush. The
+    /// final flush precedes the index write, so the index never lists a file
+    /// whose rename a power loss could take back; the next merge would trust it.
+    dirty: HashSet<PathBuf>,
     since_flush: u64,
     last_flush: Instant,
 }
@@ -256,6 +256,9 @@ impl Writer<'_> {
     }
 
     fn flush_device(&mut self) -> std::io::Result<()> {
+        for dir in self.dirty.drain() {
+            fsutil::fsync(&fs::File::open(&dir)?)?;
+        }
         fsutil::flush_device(&self.out_dir)?;
         self.since_flush = 0;
         self.last_flush = Instant::now();
@@ -283,6 +286,15 @@ impl Writer<'_> {
     fn note_written(&mut self, parent: &Path, name: &[u8]) {
         if let Some(names) = self.dir_cache.get_mut(parent) {
             names.insert(name.to_vec());
+        }
+        // Ancestors too, since `create_dir_all` may have made any of them. A
+        // folder already in the set has its ancestors in it as well.
+        let mut dir = Some(parent);
+        while let Some(d) = dir
+            && self.dirty.insert(d.to_path_buf())
+            && d != self.into
+        {
+            dir = d.parent();
         }
     }
 
@@ -325,7 +337,7 @@ impl Writer<'_> {
         fs::create_dir_all(parent)?;
 
         let src_meta = fs::metadata(src)?;
-        let tmp = tempfile::NamedTempFile::with_prefix_in(".granite-tmp.", parent)?;
+        let tmp = tempfile::NamedTempFile::new_in(&self.tmp_dir)?;
         let (got, n) = {
             let mut w = std::io::BufWriter::with_capacity(BUF_SIZE, tmp.as_file());
             let r = copy_hashing(src, &mut w, &mut self.buf)?;
@@ -381,26 +393,17 @@ pub fn execute(
     let out_layout = Layout::in_shard(into);
     fs::create_dir_all(&out_layout.dir).at(&out_layout.dir)?;
     let mut out_index = Sorter::new(&out_layout.dir, opts.sort_budget).at(&out_layout.dir)?;
-    let paths_file = out_layout.dir.join("paths");
-    let mut paths_index = match opts.layout {
-        OutputLayout::Hash => {
-            let mut s = Sorter::new(&out_layout.dir, opts.sort_budget).at(&out_layout.dir)?;
-            if mp.target {
-                for rec in IndexReader::open(&paths_file)? {
-                    s.push(rec?.line()).at(&paths_file)?;
-                }
-            }
-            Some(s)
-        }
-        OutputLayout::Paths => None,
-    };
+    let tmp_dir = out_layout.dir.join("tmp");
+    fs::create_dir_all(&tmp_dir).at(&tmp_dir)?;
 
     let mut report = MergeReport::default();
     let mut writer = Writer {
         into,
+        tmp_dir,
         buf: vec![0u8; BUF_SIZE],
         dir_cache: HashMap::new(),
         out_dir: fs::File::open(into).at(into)?,
+        dirty: HashSet::new(),
         since_flush: 0,
         last_flush: Instant::now(),
     };
@@ -411,21 +414,27 @@ pub fn execute(
         let Some((_, head)) = group.first() else {
             return Ok(());
         };
-        let held = group.iter().any(|(i, _)| mp.held(*i));
+        // The output's own files keep the paths they are at, whatever the layout,
+        // so the index stays true when the output was built with another layout.
+        let hash_path = hash_layout_path(&head.hash);
+        let mut hash_placed = group
+            .iter()
+            .any(|(i, r)| mp.held(*i) && r.path == hash_path);
         let mut last_path: Option<&[u8]> = None;
-        for (n, (i, rec)) in group.iter().enumerate() {
+        for (i, rec) in group {
             if last_path == Some(&rec.path[..]) {
                 continue;
             }
             last_path = Some(&rec.path);
             let mine = mp.held(*i);
-            if !mine && let Some(pi) = paths_index.as_mut() {
-                pi.push(rec.line()).at(&paths_file)?;
-            }
             let out_rel = match opts.layout {
+                _ if mine => rec.path.clone(),
                 OutputLayout::Paths => rec.path.clone(),
-                OutputLayout::Hash if mine || (!held && n == 0) => hash_layout_path(&head.hash),
-                OutputLayout::Hash => continue,
+                OutputLayout::Hash if hash_placed => continue,
+                OutputLayout::Hash => {
+                    hash_placed = true;
+                    hash_path.clone()
+                }
             };
             progress(head.size);
             let outcome = if mine {
@@ -467,22 +476,6 @@ pub fn execute(
 
     writer.flush_device().at(into)?;
 
-    if let Some(pi) = paths_index {
-        let sorted = pi.finish().at(&out_layout.dir)?;
-        write_atomic(&paths_file, |w| {
-            let mut iw = IndexWriter::new(w)?;
-            let mut prev = None;
-            for line in sorted {
-                let line = line?;
-                if prev.as_ref() != Some(&line) {
-                    iw.write_line(&line)?;
-                }
-                prev = Some(line);
-            }
-            iw.finish()
-        })
-        .at(&paths_file)?;
-    }
     let sorted = out_index.finish().at(&out_layout.dir)?;
     report.fingerprint = write_atomic(&out_layout.index, |w| {
         let mut iw = IndexWriter::new(w)?;

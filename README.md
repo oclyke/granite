@@ -137,19 +137,20 @@ what the collection contains. `plan` shows collisions ahead of time, and
 `--layout hash` cannot collide at all.
 
 Every copy is hash-verified. A file whose bytes do not match its index entry
-is reported and left as a temp file; the merge continues and exits 3. A
+is reported and left in `.granite/tmp/`; the merge continues and exits 3. A
 re-run skips anything already present and correct, so a crashed merge is
 resumed by running it again.
 
 `--dry-run` prints the plan, the collision and duplicate lists if any, and writes nothing. `--layout hash`
-writes each distinct content once at `objects/<xx>/<hash>` with a
-`.granite/paths` index mapping hashes to their paths; nothing can collide.
+writes each distinct content once at `objects/<xx>/<hash>`; nothing can
+collide, and the source paths are not kept.
 
 `DIR` gets its own `.granite/index`, so it is a shard and can be merged again.
 If `DIR` already has an index, it is an implicit input: `merge B --into DIR`
 is `merge DIR B --into DIR`, so drives can be added one at a time. Files
 already in `DIR` are trusted rather than re-read, collisions against them are
-reported like any other. `--layout` must match the layout `DIR` was built with.
+reported like any other. Files already in `DIR` stay where they are, so one
+`DIR` can take merges in either layout.
 
 `--under PREFIX` places every source path under `PREFIX/` in the output,
 which keeps unrelated drives from colliding:

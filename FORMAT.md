@@ -17,6 +17,7 @@ Per shard, in a `.granite/` directory at the shard root:
 | `.granite/scan.meta` | provenance of the last scan | no (disposable) |
 | `.granite/scan.journal` | present only during, or after a failed, scan | no |
 | `.granite/skipped` | log of entries the scan could not index | no (informational) |
+| `.granite/tmp/` | merge's copies in progress, and failed copies kept for inspection | no |
 
 With an external index directory (`--index-dir DIR --name NAME`) the same
 files are `DIR/NAME.index`, `DIR/NAME.hints`, `DIR/NAME.scan.meta`,
@@ -298,6 +299,7 @@ output tree contains exactly the paths that appear in the inputs.
 
 ### 10.2 `hash` layout
 
-Content is written once per hash at `objects/<first two hex chars>/<hash>`.
-The union's `(hash, size, path)` records are written, in index format, to
-`.granite/paths`. `.granite/index` describes the `objects/` tree.
+Content is written once per hash at `objects/<first two hex chars>/<hash>`,
+unless the output already holds it there. Source paths are not recorded.
+Files already in the output keep their paths, so an output may mix layouts;
+`.granite/index` describes whatever is on disk.

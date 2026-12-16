@@ -19,6 +19,12 @@ nothing about the collection changes. Merge is then trivially associative
 and order-independent. `--layout hash` is unaffected. Exit code is 1, as
 the inputs need fixing before the command can be carried out.
 
+**`hash` layout keeps no `paths` index.** The spec asks for one mapping
+hashes to their source paths. Nothing in granite read it, it was the one file
+under `.granite/` that a scan could not rebuild, and it tied the output to a
+layout. Callers that need provenance keep it themselves, for example by
+saving the source shards' indexes.
+
 **Names the filesystem aliases are a merge failure, not an "existing" hit.**
 APFS folds Unicode normalisation and, by default, case. Writing `café`
 (NFD) after `café` (NFC) finds the NFC file already there. Treating that as
@@ -40,10 +46,13 @@ files or 5 seconds.** std's `sync_all` and `sync_data` both issue
 `F_FULLFSYNC` on macOS, about 6 ms per call, which made a merge of 12,000
 small files take 85 seconds; a plain `fsync` (via `rustix`, keeping the
 crate free of `unsafe`) is 0.2 ms and still orders the data before the
-rename. The periodic `F_FULLFSYNC` bounds what a power loss can take back to
-one batch of already-renamed files; those show up on the re-run as "exists
-with different content" and must be removed by hand. Linux has no separate
-cache-flush call, so there `fsync` is the full operation.
+rename. At each flush the folders that gained entries are fsynced too, and
+the last flush comes before the output index is written, so the index never
+lists a file whose rename could still be lost. The periodic `F_FULLFSYNC`
+bounds what a power loss can take back to one batch of already-renamed files;
+those show up on the re-run as "exists with different content" and must be
+removed by hand. Linux has no separate cache-flush call, so there `fsync` is
+the full operation.
 
 **`--index-dir` is also accepted by `merge` and `verify`.** Otherwise a shard
 scanned from read-only media could never be merged or verified. `--name`
@@ -74,8 +83,6 @@ the merge did not write.
   (`IndexHeader::check`) instead of two.
 - **Same hash, different size across inputs** is a corrupt index (or a hash
   collision) and aborts `plan`/`merge` with exit 1.
-- **`hash` layout `paths` index** lives at `DIR/.granite/paths` rather than
-  in the data tree, so `verify` on the output stays clean.
 - **Refusal messages** follow the spec's wording and add a line naming the
   offending file, since `plan` and `merge` take many inputs.
 - **Foreign journal** (different producer) is discarded with a notice and a

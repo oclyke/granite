@@ -468,11 +468,44 @@ fn hash_layout_has_no_collisions() {
     assert!(r.failed.is_empty(), "{:?}", r.failed);
     assert_eq!(r.written, mp.plan.report.union.distinct_hashes);
     assert_eq!(
-        records(&out.join(".granite/paths")).len() as u64,
-        mp.plan.report.union.materialised_paths
+        records(&out.join(".granite/index")).len() as u64,
+        mp.plan.report.union.distinct_hashes
     );
     let verified = do_verify(&out);
     assert!(verified.is_clean());
+}
+
+#[test]
+fn stale_source_leaves_partial_copy_outside_the_tree() {
+    let f = fixture();
+    let out = f.base.join("out");
+    let src = &f.shards[2];
+    fs::write(src.join("unrelated/x"), b"changed after scan").unwrap();
+    let opts = MergeOptions {
+        layout: OutputLayout::Hash,
+        ..merge_opts()
+    };
+    let mp = merge::prepare(std::slice::from_ref(src), &out, &opts).unwrap();
+    let r = merge::execute(&mp, &out, &opts, &mut |_| {}).unwrap();
+    assert_eq!(r.failed.len(), 1, "{:?}", r.failed);
+    assert_eq!(fs::read_dir(out.join(".granite/tmp")).unwrap().count(), 1);
+    assert!(do_verify(&out).is_clean());
+}
+
+#[test]
+fn layouts_mix_in_one_output() {
+    let f = fixture();
+    let hash = MergeOptions {
+        layout: OutputLayout::Hash,
+        ..merge_opts()
+    };
+    for (first, second) in [(&merge_opts(), &hash), (&hash, &merge_opts())] {
+        let out = f.base.join(format!("mix-{:?}", first.layout));
+        merge_with(&f.shards[..1], &out, first);
+        merge_with(&f.shards[1..], &out, second);
+        let verified = do_verify(&out);
+        assert!(verified.is_clean(), "{:?}", verified.missing);
+    }
 }
 
 #[test]
